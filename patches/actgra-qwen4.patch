@@ -1,0 +1,103 @@
+diff --git a/pocketrl/actgra.py b/pocketrl/actgra.py
+index c13ec2f..8d76e90 100644
+--- a/pocketrl/actgra.py
++++ b/pocketrl/actgra.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ from contextlib import contextmanager
+ from dataclasses import dataclass, field
+ import math
++import re
+ 
+ import torch
+ from torch import nn
+@@ -191,6 +192,8 @@ class ActGRA:
+         remainder_bits: int,
+         max_grad_norm: float,
+         seed: int,
++        exclude: tuple[str, ...] = (),
++        extra_anchors: tuple[nn.Module, ...] = (),
+     ):
+         if rank < 1 or refresh < 1 or min_sketch_tokens < 0:
+             raise ValueError("Rank and refit interval must be positive and the sketch token budget nonnegative")
+@@ -200,6 +203,11 @@ class ActGRA:
+             raise ValueError("Maximum gradient norm must be positive and finite")
+         if remainder_bits not in (4, 8):
+             raise ValueError("Rounding remainder must use four or eight bits")
++        self._exclude = tuple(exclude)
++
++        def excluded(parameter_name: str) -> bool:
++            return any(re.search(pattern, parameter_name) for pattern in self._exclude)
++
+         self.rank = rank
+         self.refresh = refresh
+         self.min_sketch_tokens = min_sketch_tokens
+@@ -218,6 +226,8 @@ class ActGRA:
+         for name, module in model.named_modules():
+             if not name.startswith("model.layers.") or not isinstance(module, nn.Linear):
+                 continue
++            if excluded(name + ".weight"):
++                continue
+             if module.weight.dtype != torch.bfloat16:
+                 raise ValueError(f"ActGRA requires BF16 projected weights, received {module.weight.dtype} for {name}")
+             layer_seed = seed * 10007 + len(self._layers) * 1009 + 17
+@@ -235,6 +245,9 @@ class ActGRA:
+             if name in projected_names or name.startswith(("model.embed_tokens.", "lm_head.")):
+                 parameter.requires_grad_(False)
+                 continue
++            if excluded(name):
++                parameter.requires_grad_(False)
++                continue
+             if parameter.ndim != 1 and not name.endswith(".linear_attn.conv1d.weight"):
+                 raise ValueError(f"No ActGRA parameter rule for {name}")
+             parameter.requires_grad_(True)
+@@ -248,6 +261,12 @@ class ActGRA:
+         for layer in self._layers.values():
+             self._hooks.append(layer.module.register_forward_hook(self._projection_hook(layer)))
+         self._hooks.append(model.model.embed_tokens.register_forward_hook(self._embed_anchor))
++        # Extra anchors for frozen embedding paths that feed projected Linears but sit outside
++        # the embed_tokens trunk -- e.g. Qwen4's PLE n-gram lookup, whose table lives on host
++        # RAM. Without one, those Linears' outputs never require grad, the projection hook
++        # sleeps, and step() aborts on a missing gradient.
++        for _anchor in extra_anchors:
++            self._hooks.append(_anchor.register_forward_hook(self._detached_anchor))
+ 
+     @property
+     def needs_refit(self) -> bool:
+@@ -257,6 +276,15 @@ class ActGRA:
+         if self._step_active and torch.is_grad_enabled():
+             output.requires_grad_(True)
+ 
++    def _detached_anchor(self, _module, _inputs, output):
++        # Like _embed_anchor, but returns a detached grad-requiring copy: the source path (e.g.
++        # the PLE n-gram table) is frozen and may live on another device (host RAM), so detaching
++        # keeps backward from routing into it -- and off the accelerator -- while still making the
++        # downstream Linears gradient-bearing.
++        if self._step_active and torch.is_grad_enabled():
++            return output.detach().requires_grad_(True)
++        return output
++
+     def _projection_hook(self, layer: _ProjectedLinear):
+         def project(_module, inputs, output):
+             if not self._step_active or not torch.is_grad_enabled() or not output.requires_grad:
+@@ -334,11 +362,20 @@ class ActGRA:
+             raise RuntimeError("Call begin_step() before computing ActGRA gradients")
+ 
+         squares = {device: torch.zeros((), device=device, dtype=torch.float32) for device in self._generators}
++        missing = []
+         for layer in self._layers.values():
+             gradient = layer.gradient
+             if gradient is None:
+-                raise RuntimeError(f"Missing ActGRA backward gradient for {layer.name}")
++                missing.append(layer.name)
++                continue
+             squares[gradient.device].add_(gradient.square().sum())
++        if missing:
++            shown = ", ".join(missing[:15])
++            more = f" (+{len(missing) - 15} more)" if len(missing) > 15 else ""
++            raise RuntimeError(
++                f"Missing ActGRA backward gradient for {len(missing)} projected layer(s) "
++                f"-- non-differentiable path (exclude it) or missing anchor: {shown}{more}"
++            )
+         for parameter, _ in self._small.values():
+             if parameter.grad is not None:
+                 squares[parameter.device].add_(parameter.grad.float().square().sum())
