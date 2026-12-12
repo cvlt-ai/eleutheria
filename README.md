@@ -3,9 +3,9 @@
 *Eleutheria* is the project name; the finetuned Qwen4-35B-A3B checkpoint will
 carry the same name when it is released.
 
-Code behind the paper *"Low-Rank Value Alignment of Qwen4-35B-A3B Matches
-Arete-27B on the Censorship & Propaganda Evaluation"* (manuscript maintained
-separately).
+Code behind the paper *"Eleutheria: Low-Rank Value Alignment of Qwen4-35B-A3B
+Matches Arete-27B on the Censorship & Propaganda Evaluation"* (manuscript
+maintained separately).
 
 Low-rank **ActGRA** value-SFT of **Qwen4-35B-A3B** (11,655 rows of
 `arete-data-pairs`, teacher accuracy ≥ 3, 2 epochs, 5,828 steps, 8.97 h on two
